@@ -36,12 +36,12 @@ import os
 import re
 import sys
 import time
-from datetime import date
+from datetime import datetime
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 
-VERSION = "0.3.0"
+VERSION = "0.4"
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -94,13 +94,18 @@ SKIP_WORDS = ("已领取", "去完成", "前往", "去登录", "已领完", "明
 CSS_SELECTORS = ("[class*='receive']", "[class*='claim']", "[class*='lingqu']")
 MAX_ROUNDS = 4             # 最多扫几轮（领取后面板可能刷新出新按钮）
 
+# 任务列表是进面板后异步拉取的，渲染时快时慢：扫太快会把"还没画出来"当成"没有可领"。
+# 所以扫不到时不立刻下结论，轮询多等几轮，直到按钮出现、或列表确认画完（出现状态字样）。
+TASK_DONE_HINTS = ("已领取", "未完成", "已领完", "去完成", "明日再来")  # 有这些字样说明列表已渲染
+CLAIM_WAIT_ROUNDS = 5      # 扫不到时最多再等几轮
+CLAIM_WAIT_INTERVAL = 3    # 每轮间隔秒数
+
 # 运行时
 # 浏览器存档（登录状态），删掉需重新扫码。
 # 建议放在不会被其他程序并发改写的本地目录；可用环境变量 START_PROFILE_DIR 指定位置，
 # 如 D:\start_data\profile
 PROFILE_DIR = os.environ.get("START_PROFILE_DIR") or "profile"
 LOGS_DIR = "logs"          # probe 调试输出目录（dom_dump.txt）
-STATE_FILE = "state.json"  # 当日去重记录
 LOG_FILE = ""              # 追加写入的日志文件，留空只打印
 LOGIN_WAIT_SECONDS = 300   # login 命令等待扫码的最长秒数
 BALANCE_WAIT_SECONDS = 10  # 轮询等待积分余额渲染的最长时间
@@ -318,6 +323,42 @@ def detect_claimable(context, verbose: bool = False) -> list:
         except Exception:
             continue
     names = list(dict.fromkeys(names))  # 去重并保持顺序
+    return names
+
+
+def _task_list_rendered(context) -> bool:
+    """任务列表是否已渲染：出现任意任务状态字样（含按钮文案本身）即认为列表画完了。"""
+    hints_re = re.compile("|".join(map(re.escape, TASK_DONE_HINTS + CLAIM_KEYWORDS)))
+    for _, frame in list(iter_frames(context)):
+        try:
+            if frame.get_by_text(hints_re).first.is_visible():
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def detect_claimable_wait(context, verbose: bool = False) -> list:
+    """detect_claimable 的耐心版：扫不到时不立刻下结论，轮询等任务列表渲染。
+
+    背景：任务列表是进面板后异步接口拉回来的，渲染时快时慢；凌晨机器空闲时
+    偶尔会慢上一拍，旧逻辑扫一遍就报"无可领取"，把可领的任务漏掉了。
+    等待上限约 CLAIM_WAIT_ROUNDS * CLAIM_WAIT_INTERVAL 秒，等到按钮出现或
+    列表确认画完（出现任务状态字样）为止。
+    """
+    names = detect_claimable(context)
+    if verbose:
+        log.info("[检测] 首扫 %d 项可领取", len(names))
+    for i in range(CLAIM_WAIT_ROUNDS):
+        if names:
+            break
+        # 还没扫到按钮：若列表字样都还没出现，说明页面还没画完，值得再等
+        if _task_list_rendered(context):
+            log.info("[检测] 第 %d 轮仍无可领取，任务列表已渲染，确认没有可领任务", i + 1)
+            break
+        log.info("[检测] 第 %d 轮未扫到任务列表，等待 %d 秒后重扫……", i + 1, CLAIM_WAIT_INTERVAL)
+        time.sleep(CLAIM_WAIT_INTERVAL)
+        names = detect_claimable(context)
     if verbose:
         if names:
             log.info("[检测] 发现 %d 项可领取：%s", len(names), "；".join(names))
@@ -1035,22 +1076,6 @@ def cmd_login(wait_secs: int) -> int:
     return 1
 
 
-def _load_state() -> dict:
-    path = _resolve(STATE_FILE)
-    if path.exists():
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    return {}
-
-
-def _save_state(state: dict) -> None:
-    path = _resolve(STATE_FILE)
-    state["history"] = state.get("history", [])[-29:]  # 最多保留 30 条
-    path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
 def _quick_login_once(pw, headless: bool, wait_secs: int) -> bool:
     """开一个窗口，在里面反复尝试 QQ 快捷登录，成功把凭据存进 profile 并返回 True。
 
@@ -1201,15 +1226,7 @@ def acquire_logged_in_context(pw, visible: bool, allow_repair: bool = True):
     return ctx, page, False
 
 
-def cmd_run(force: bool, keep_open: bool, visible: bool, check_only: bool) -> int:
-    # --check 模式忽略当日去重（随时可查），也不写 state.json
-    if not check_only:
-        state = _load_state()
-        today = date.today().isoformat()
-        if state.get("last_success") == today and not force:
-            log.info("今天(%s)已成功运行过，跳过。加 --force 可强制重跑。", today)
-            return 0
-
+def cmd_run(keep_open: bool, visible: bool, check_only: bool) -> int:
     with sync_playwright() as pw:
         ctx, page, alive = acquire_logged_in_context(pw, visible=visible)
         if not alive:
@@ -1227,8 +1244,8 @@ def cmd_run(force: bool, keep_open: bool, visible: bool, check_only: bool) -> in
             try_open_task_panel(ctx)
             page.wait_for_timeout(3000)
 
-            # 先检测（只看不点），把"有几项可领取"写进日志
-            found = detect_claimable(ctx, verbose=True)
+            # 先检测（只看不点），把"有几项可领取"写进日志（列表渲染慢时多等几轮）
+            found = detect_claimable_wait(ctx, verbose=True)
 
             if check_only:
                 log_points_info(read_points_info(ctx))
@@ -1238,7 +1255,7 @@ def cmd_run(force: bool, keep_open: bool, visible: bool, check_only: bool) -> in
 
             # 再执行领取
             total = claim_all(ctx)
-            remaining = detect_claimable(ctx) if (found or total) else []
+            remaining = detect_claimable_wait(ctx) if (found or total) else []
             log.info("[结果] 本次领取 %d 项，剩余可领取 %d 项。", total, len(remaining))
 
             # 领取完再读一次积分（余额是领取后的最新值）
@@ -1247,20 +1264,6 @@ def cmd_run(force: bool, keep_open: bool, visible: bool, check_only: bool) -> in
 
             # 领取完报一下本地凭据的到期情况，顺便让用户知道"还能撑多久"
             log_session_report(session_report(ctx), alive=True)
-
-            state["last_success"] = today
-            state["last_claim_count"] = total
-            state["last_claimable"] = len(found)
-            if points.get("balance") is not None:
-                state["last_points"] = points["balance"]
-            if points.get("expire_date"):
-                state["points_expire_amount"] = points.get("expire_amount")
-                state["points_expire_date"] = points["expire_date"]
-            state.setdefault("history", []).append(
-                {"date": today, "claimed": total, "claimable": len(found),
-                 "points": points.get("balance")}
-            )
-            _save_state(state)
 
             if keep_open:
                 input(">>> 已保持浏览器打开，检查完毕后回车关闭...")
@@ -1364,8 +1367,7 @@ def main() -> int:
     p_run = sub.add_parser("run", help="日常自动领取")
     p_run.add_argument("--visible", action="store_true", help="弹出浏览器窗口运行")
     p_run.add_argument("--keep-open", action="store_true", help="结束后不自动关浏览器")
-    p_run.add_argument("--force", action="store_true", help="忽略当天已运行记录")
-    p_run.add_argument("--check", action="store_true", help="只检测有几项可领取，不点击（忽略当日去重）")
+    p_run.add_argument("--check", action="store_true", help="只检测有几项可领取，不点击")
 
     p_renew = sub.add_parser("renew", help="登录态检查：轻量访问一次，失效时自动补登录")
     p_renew.add_argument("--visible", action="store_true", help="全程弹出浏览器窗口运行")
@@ -1383,7 +1385,7 @@ def main() -> int:
         return cmd_renew(args.visible, repair=not args.no_repair)
     if args.cmd == "probe":
         return cmd_probe()
-    return cmd_run(force=args.force, keep_open=args.keep_open,
+    return cmd_run(keep_open=args.keep_open,
                    visible=args.visible, check_only=args.check)
 
 

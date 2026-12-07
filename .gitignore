@@ -19,12 +19,15 @@ dist/
 # 运行产物（含登录状态，绝不提交！）
 profile/
 logs/
-state.json
 session_backup.json
+app_client.json
 config.yaml
 output/
 downloads/
 exports/
+
+# 内部逆向笔记与方案文档（不对外公开）
+docs/
 
 # 日志
 *.log
